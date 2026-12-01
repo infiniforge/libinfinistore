@@ -47,6 +47,10 @@ class SftpClientPool : Closeable {
     private val retired = mutableListOf<ActiveClient>()
     private val connectedBefore = mutableSetOf<String>()
     private val lock = Any()
+    private val connectionLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    @Volatile private var closed = false
+    private fun connectionLock(connectionId: String): Any =
+        connectionLocks.computeIfAbsent(connectionId) { Any() }
     // Channel.connect swallows InterruptedException while waiting for SSH's
     // confirmation. Keep that handshake off cancellable icon/transfer workers.
     private val channelOpens = java.util.concurrent.ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS,
@@ -268,30 +272,49 @@ class SftpClientPool : Closeable {
         }
     }
 
-    /** Replace only the failed pooled session; another thread may already have refreshed it. */
+    /** Replace only one connection; its network handshake never holds the pool-wide map lock. */
     private fun replaceStaleClient(config: SftpConfig, credentials: SftpCredentials,
-        stale: ActiveClient): ActiveClient = NetworkConnectionStatus.reconnect(NetworkConnectionStatus.Key("sftp", config.id)) { synchronized(lock) {
-        val current = clients[config.id]
-        if (current !== stale && current?.session?.isConnected == true) return@synchronized current
-        reapRetired()
-        if (retired.count { it.config.id == config.id } >= 4)
-            throw IOException("SFTP reconnect is waiting for existing streams to close")
-        // A refused new channel need not mean existing transfers have failed.
-        // Retire routing without disconnecting their live read/write channels.
-        if (current != null) {
-            clients.remove(config.id)
-            synchronized(current.lifecycleLock) { current.retiring = true }
-            if (current.session.isConnected) retired.add(current) else disconnectClient(current)
+        stale: ActiveClient): ActiveClient = synchronized(connectionLock(config.id)) {
+        NetworkConnectionStatus.reconnect(NetworkConnectionStatus.Key("sftp", config.id)) {
+            val current = synchronized(lock) { clients[config.id] }
+            if (current !== stale && current?.session?.isConnected == true) return@reconnect current
+            reapRetired(config.id).forEach(::disconnectClient)
+            var disconnectNow: ActiveClient? = null
+            synchronized(lock) {
+                if (retired.count { it.config.id == config.id } >= 4)
+                    throw IOException("SFTP reconnect is waiting for existing streams to close")
+                // Keep live independent streams on the retired session until they close.
+                if (current != null && clients[config.id] === current) {
+                    clients.remove(config.id)
+                    synchronized(current.lifecycleLock) { current.retiring = true }
+                    if (current.session.isConnected) retired.add(current) else disconnectNow = current
+                }
+            }
+            disconnectNow?.let(::disconnectClient)
+            val fresh = createClient(config, credentials)
+            val published = synchronized(lock) {
+                if (closed) false else {
+                    clients[config.id] = fresh
+                    connectedBefore.add(config.id)
+                    true
+                }
+            }
+            if (!published) {
+                disconnectClient(fresh)
+                throw IOException("SFTP client pool is closed")
+            }
+            com.infinifolder.storage.DiagnosticLog.record("sftp.session.reconnected", "connection=${config.id}")
+            fresh
         }
-        val fresh = createClient(config, credentials)
-        clients[config.id] = fresh
-        com.infinifolder.storage.DiagnosticLog.record("sftp.session.reconnected", "connection=${config.id}")
-        fresh
-    } }
+    }
 
     private fun discardClient(connectionId: String, stale: ActiveClient) {
-        synchronized(lock) {
-            if (clients[connectionId] === stale) clients.remove(connectionId)
+        synchronized(connectionLock(connectionId)) {
+            synchronized(lock) {
+                if (clients[connectionId] === stale) clients.remove(connectionId)
+            }
+            // Disconnecting a stale session can interact with blocked channel I/O;
+            // never keep unrelated connections waiting on the map lock.
             disconnectClient(stale)
         }
     }
@@ -303,34 +326,42 @@ class SftpClientPool : Closeable {
         try { client.session.disconnect() } catch (_: Exception) {}
     }
 
-    private fun getOrCreateClient(config: SftpConfig, credentials: SftpCredentials): ActiveClient {
-        synchronized(lock) {
-            reapRetired()
-            val existing = clients[config.id]
-            if (existing != null && existing.session.isConnected) {
-                return existing
-            }
-            if (existing != null) {
-                disconnect(config.id)
-            }
+    private fun getOrCreateClient(config: SftpConfig, credentials: SftpCredentials): ActiveClient =
+        synchronized(connectionLock(config.id)) {
+            if (closed) throw IOException("SFTP client pool is closed")
+            reapRetired(config.id).forEach(::disconnectClient)
+            val existing = synchronized(lock) { clients[config.id] }
+            if (existing != null && existing.session.isConnected) return@synchronized existing
+            val stale = if (existing != null) synchronized(lock) {
+                if (clients[config.id] === existing) clients.remove(config.id) else null
+            } else null
+            stale?.let(::disconnectClient)
 
-            val fresh = if (config.id in connectedBefore)
+            val reconnect = synchronized(lock) { config.id in connectedBefore }
+            val fresh = if (reconnect)
                 NetworkConnectionStatus.reconnect(NetworkConnectionStatus.Key("sftp", config.id)) { createClient(config, credentials) }
-                else createClient(config, credentials)
-            clients[config.id] = fresh
-            connectedBefore.add(config.id)
-            return fresh
+            else createClient(config, credentials)
+            val published = synchronized(lock) {
+                if (closed) false else {
+                    clients[config.id] = fresh
+                    connectedBefore.add(config.id)
+                    true
+                }
+            }
+            if (!published) {
+                disconnectClient(fresh)
+                throw IOException("SFTP client pool is closed")
+            }
+            fresh
         }
-    }
 
-    // Called under the pool lock. A retired range call finishes on its old session;
-    // independent streams retain theirs until their normal close/cancellation.
-    private fun reapRetired() {
-        val ready = retired.filter { synchronized(it.lifecycleLock) {
+    /** Called under a connection lock. Only finished retired sessions are disconnected. */
+    private fun reapRetired(connectionId: String): List<ActiveClient> = synchronized(lock) {
+        val ready = retired.filter { it.config.id == connectionId && synchronized(it.lifecycleLock) {
             it.users == 0 && it.streams.none { channel -> channel.isConnected }
         } }
         retired.removeAll(ready.toSet())
-        ready.forEach(::disconnectClient)
+        ready
     }
 
     private fun createClient(config: SftpConfig, credentials: SftpCredentials): ActiveClient {
@@ -493,19 +524,26 @@ class SftpClientPool : Closeable {
     }
 
     fun disconnect(connectionId: String) {
-        synchronized(lock) {
-            clients.remove(connectionId)?.let(::disconnectClient)
-            retired.filter { it.config.id == connectionId }.also { retired.removeAll(it.toSet()) }
-                .forEach(::disconnectClient)
+        synchronized(connectionLock(connectionId)) {
+            val toDisconnect = synchronized(lock) {
+                val active = clients.remove(connectionId)
+                val old = retired.filter { it.config.id == connectionId }
+                retired.removeAll(old.toSet())
+                listOfNotNull(active) + old
+            }
+            toDisconnect.distinct().forEach(::disconnectClient)
         }
     }
 
     override fun close() {
-        synchronized(lock) {
-            clients.values.forEach(::disconnectClient)
-            clients.clear()
-            retired.forEach(::disconnectClient)
-            retired.clear()
+        closed = true
+        val toDisconnect = synchronized(lock) {
+            (clients.values.toList() + retired).distinct().also {
+                clients.clear()
+                retired.clear()
+            }
         }
+        toDisconnect.forEach(::disconnectClient)
+        channelOpens.shutdownNow()
     }
 }
