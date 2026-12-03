@@ -13,7 +13,7 @@ internal class SftpIoGuard(timeoutSeconds: Int, private val disconnect: () -> Un
         private val aborts = Executors.newCachedThreadPool { task -> Thread(task, "SftpStallAbort").apply { isDaemon = true } }
     }
     private val lock = Any()
-    private val timeoutNanos = TimeUnit.SECONDS.toNanos(timeoutSeconds.toLong().coerceAtLeast(120))
+    private val timeoutNanos = TimeUnit.SECONDS.toNanos(timeoutSeconds.toLong().coerceAtLeast(1))
     @Volatile private var progressAt = System.nanoTime()
     @Volatile private var expired = false
     private var stage: String? = null

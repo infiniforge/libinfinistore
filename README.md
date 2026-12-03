@@ -68,8 +68,11 @@ uses the common container mapping for archive browsing.
 
 SFTP positional reads borrow a reusable range channel separately from metadata.
 Independent streams are bounded per session; cancellable channel-open waiters
-close late confirmations. Read-only calls and channel setup can reconnect once,
-including refusal while the session still reports connected. Connected retired
+close late confirmations. Read-only metadata/channel setup reconnects once, including refusal while the
+session still reports connected. Established range reads can reconnect and replay
+the exact range; sequential reads resume at their delivered byte offset with a
+bounded retry budget and remote size/mtime validation. Inactivity respects the
+configured timeout. See [read recovery and tests](docs/sftp-recovery.md). Connected retired
 sessions retain active streams until their owners close them. Failed retries remain
 explicit errors; write callbacks are not replayed. The shared RECONNECTING activity
 signal lets hosts display connection recovery without parsing diagnostic logs.

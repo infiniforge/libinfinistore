@@ -32,6 +32,7 @@ class SftpClientPool : Closeable {
         var channel: ChannelSftp,
         val config: SftpConfig,
         val credentials: SftpCredentials,
+        val generation: Long,
         var lastUsedMillis: Long = System.currentTimeMillis()
     ) {
         val rangeLock = Any()
@@ -43,6 +44,7 @@ class SftpClientPool : Closeable {
         val streams = CopyOnWriteArrayList<ChannelSftp>()
     }
 
+    private val generations = java.util.concurrent.atomic.AtomicLong()
     private val clients = mutableMapOf<String, ActiveClient>()
     private val retired = mutableListOf<ActiveClient>()
     private val connectedBefore = mutableSetOf<String>()
@@ -236,14 +238,14 @@ class SftpClientPool : Closeable {
     }
 
     /** One reusable range channel per session; idle block devices hold no channel. */
-    internal fun <T> withRangeChannel(config: SftpConfig, credentials: SftpCredentials, block: (ChannelSftp) -> T): T {
+    internal fun <T> withRangeChannel(config: SftpConfig, credentials: SftpCredentials, block: (ChannelSftp, Long) -> T): T {
         val client = getOrCreateClient(config, credentials)
         fun read(owner: ActiveClient): T = useClient(owner) { synchronized(owner.rangeLock) {
             RecoveryCancellation.check()
             try {
                 val channel = owner.rangeChannel?.takeIf { it.isConnected }
                     ?: connectChannel(owner, config, 1).also { owner.rangeChannel = it }
-                block(channel)
+                block(channel, owner.generation)
             } catch (error: Exception) {
                 disconnectChannel(owner.rangeChannel)
                 owner.rangeChannel = null
@@ -252,25 +254,41 @@ class SftpClientPool : Closeable {
         } }
         try { return read(client) } catch (first: Exception) {
             RecoveryCancellation.check()
-            // Retry only channel setup, before the range callback has executed.
-            if (first !is ChannelOpenFailure) throw first
+            // The callback is read-only and resets its destination before replay.
+            if (first !is ChannelOpenFailure && !isSessionUnavailable(client, first)) throw first
             com.infinifolder.storage.DiagnosticLog.record("sftp.session.reconnect",
-                "connection=${config.id} operation=open-range-channel")
-            return read(replaceStaleClient(config, credentials, client))
+                "connection=${config.id} operation=range-read")
+            try { return read(replaceStaleClient(config, credentials, client)) }
+            catch (retry: Exception) {
+                if (retry !== first) retry.addSuppressed(first)
+                com.infinifolder.storage.DiagnosticLog.record("sftp.session.reconnect.failed", "connection=${config.id} operation=range-read", retry)
+                throw retry
+            }
         }
     }
 
     private fun isSessionUnavailable(client: ActiveClient, error: Throwable): Boolean {
-        if (!client.session.isConnected) return true
-        return generateSequence(error) { it.cause }.any { cause ->
+        if (generateSequence(error) { it.cause }.any { it is java.io.InterruptedIOException && it !is java.net.SocketTimeoutException || it is InterruptedException }) return false
+        return !client.session.isConnected || isReadTransportFailure(error)
+    }
+
+    private fun isReadTransportFailure(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.any { cause ->
+            if (cause is java.net.SocketException || cause is java.net.SocketTimeoutException || cause is java.io.EOFException ||
+                cause is SftpException && cause.id in setOf(ChannelSftp.SSH_FX_NO_CONNECTION, ChannelSftp.SSH_FX_CONNECTION_LOST)) return@any true
             val message = cause.message.orEmpty()
-            message.contains("session is down", ignoreCase = true) ||
+            // JSch's streamed READ sender erases its cause as IOException("error"),
+            // sometimes before Session.isConnected observes the dropped socket.
+            (cause is IOException && message == "error") ||
+                message.contains("session is down", ignoreCase = true) ||
                 message.contains("session is not connected", ignoreCase = true) ||
                 // JSch may leave Session.isConnected true after its shared input
                 // stream has been closed. The next SFTP request then fails here.
-                message.contains("inputstream is closed", ignoreCase = true)
+                message.contains("inputstream is closed", ignoreCase = true) ||
+                message.contains("pipe closed", ignoreCase = true) ||
+                message.contains("stream closed", ignoreCase = true) ||
+                message.contains("channel is closed", ignoreCase = true)
         }
-    }
 
     /** Replace only one connection; its network handshake never holds the pool-wide map lock. */
     private fun replaceStaleClient(config: SftpConfig, credentials: SftpCredentials,
@@ -436,7 +454,7 @@ class SftpClientPool : Closeable {
                 channel.disconnect()
                 throw e
             }
-            return ActiveClient(session, channel, config, credentials)
+            return ActiveClient(session, channel, config, credentials, generations.incrementAndGet())
         } catch (e: Exception) {
             session.disconnect()
             throw e
@@ -456,34 +474,55 @@ class SftpClientPool : Closeable {
         }
     }
 
+    private data class ReadVersion(val size: Long, val modified: Int)
+
     fun openStream(config: SftpConfig, credentials: SftpCredentials, remotePath: String): InputStream {
-        val channel = openReadChannel(config, credentials)
-        val guard = SftpIoGuard(config.timeoutSeconds) { disconnectChannel(channel) }
-        val sftpStream = try { guard.call("open read") { channel.get(remotePath, guard.monitor) } } catch (e: Exception) {
-            guard.close(); disconnectChannel(channel)
-            throw e
-        }
-        val buffered = java.io.BufferedInputStream(sftpStream, 128 * 1024)
-        return object : InputStream() {
-            private var closed = false
-
-            override fun read(): Int = guard.call("read") { buffered.read() }
-
-            override fun read(b: ByteArray): Int = guard.call("read") { buffered.read(b, 0, b.size) }
-
-            override fun read(b: ByteArray, off: Int, len: Int): Int = guard.call("read") { buffered.read(b, off, len) }
-
-            override fun skip(n: Long): Long = guard.call("skip") { buffered.skip(n) }
-
-            override fun available(): Int = buffered.available()
-
-            override fun close() {
-                if (!closed) {
-                    closed = true
-                    try { RecoveryCancellation.withoutCancellation { guard.call("close read") { buffered.close() } } } finally { guard.close(); disconnectChannel(channel) }
+        var version: ReadVersion? = null
+        var lastGeneration: Long? = null
+        fun open(position: Long, reconnect: Boolean): InputStream {
+            if (reconnect) {
+                com.infinifolder.storage.DiagnosticLog.record("sftp.stream.resume", "connection=${config.id} offset=$position")
+                val current = synchronized(lock) { clients[config.id] }
+                if (current != null && current.generation == lastGeneration)
+                    replaceStaleClient(config, credentials, current)
+            }
+            val channel = openReadChannel(config, credentials)
+            val session = channel.session
+            lastGeneration = synchronized(lock) { clients[config.id]?.takeIf { it.session === session }?.generation }
+            val guard = SftpIoGuard(config.timeoutSeconds) { disconnectChannel(channel) }
+            try {
+                val attrs = guard.call("read identity") { channel.stat(remotePath) }
+                val observed = ReadVersion(attrs.size, attrs.mTime)
+                val original = version
+                if (original != null && original != observed)
+                    throw IOException("SFTP source changed while reconnecting; restart the read")
+                version = observed
+                val raw = guard.call("open read") { channel.get(remotePath, guard.monitor, position) }
+                val buffered = java.io.BufferedInputStream(raw, 128 * 1024)
+                if (reconnect) com.infinifolder.storage.DiagnosticLog.record("sftp.stream.resumed", "connection=${config.id} offset=$position size=${observed.size}")
+                return object : InputStream() {
+                    private var closed = false
+                    override fun read(): Int = guard.call("read") { buffered.read() }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int = guard.call("read") { buffered.read(b, off, len) }
+                    override fun available(): Int = buffered.available()
+                    override fun close() {
+                        if (closed) return
+                        closed = true
+                        try { RecoveryCancellation.withoutCancellation { guard.call("close read") { buffered.close() } } }
+                        finally { guard.close(); disconnectChannel(channel) }
+                    }
                 }
+            } catch (error: Exception) {
+                guard.close(); disconnectChannel(channel)
+                throw error
             }
         }
+        return ResumingSftpInput(::open, { error ->
+            // Never reinterpret a changed file or server status such as missing/permission denied as transport loss.
+            val current = synchronized(lock) { clients[config.id] }
+            if (error.message?.startsWith("SFTP source changed") == true) false
+            else error is ChannelOpenFailure || isReadTransportFailure(error) || current?.let { isSessionUnavailable(it, error) } == true
+        }, { version?.size })
     }
 
     fun openWriteStream(config: SftpConfig, credentials: SftpCredentials, remotePath: String): OutputStream {

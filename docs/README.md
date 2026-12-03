@@ -14,3 +14,5 @@ Storage providers and remote/backend resource access.
 - [CAPABILITIES.md](../CAPABILITIES.md) — runtime capability registration and discovery contract.
 - [dependencies.md](dependencies.md) — API, architecture, or behavior details.
 - [SOURCE_PROVENANCE.md](../SOURCE_PROVENANCE.md) — source history, provenance, license, and attribution records.
+
+- [SFTP read recovery, timeout/cancellation policy and loopback verification](sftp-recovery.md).

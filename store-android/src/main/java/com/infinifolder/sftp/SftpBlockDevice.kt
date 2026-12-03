@@ -27,6 +27,8 @@ class SftpBlockDevice(
     private var readCount = 0L
     private var bytesReturned = 0L
     private var lastReportMs = 0L
+    private var sourceVersion: Pair<Long, Int>? = null
+    private var validatedGeneration: Long? = null
 
     private fun fetchSize(): Long = clientPool.withReadChannel(config, credentials) { channel ->
         channel.stat(remotePath).size
@@ -59,32 +61,47 @@ class SftpBlockDevice(
         return try {
             // Each range closes early. Large streaming read-ahead queues must
             // otherwise be drained on every close, even for a tiny metadata read.
-            clientPool.withRangeChannel(config, credentials) { reader ->
-                stage = "opening-range"
-                val stream = object : java.io.FilterInputStream(reader.get(remotePath, null, offset)) {
-                    override fun close() = com.infinifolder.archive.RecoveryCancellation.withoutCancellation { super.close() }
-                }
-                stream.use { inStream ->
-                    stage = "reading-range"
-                    while (total < toRead) {
-                        com.infinifolder.archive.RecoveryCancellation.check()
-                        val r = inStream.read(buffer, dstOffset + total, toRead - total)
-                        if (r <= 0) break
-                        total += r
+            clientPool.withRangeChannel(config, credentials) { reader, generation ->
+                total = 0 // Retry overwrites the failed range, never appends or skips bytes.
+                val guard = SftpIoGuard(config.timeoutSeconds) { reader.disconnect() }
+                try {
+                    guard.call("range read") {
+                        if (validatedGeneration != generation) {
+                            val attrs = reader.stat(remotePath)
+                            val observed = attrs.size to attrs.mTime
+                            if (observed.first != currentSize || sourceVersion?.let { it != observed } == true)
+                                throw IOException("SFTP source changed while reconnecting; reopen the device")
+                            sourceVersion = observed
+                            validatedGeneration = generation
+                        }
+                        stage = "opening-range"
+                        val stream = object : java.io.FilterInputStream(reader.get(remotePath, guard.monitor, offset)) {
+                            override fun close() = com.infinifolder.archive.RecoveryCancellation.withoutCancellation { super.close() }
+                        }
+                        stream.use { inStream ->
+                            stage = "reading-range"
+                            while (total < toRead) {
+                                com.infinifolder.archive.RecoveryCancellation.check()
+                                val r = inStream.read(buffer, dstOffset + total, toRead - total)
+                                if (r < 0) throw java.io.EOFException("SFTP range ended before its declared length")
+                                if (r == 0) throw IOException("SFTP range made no progress")
+                                total += r
+                            }
+                            stage = "closing-range"
+                            total
+                        }.also {
+                            readCount++
+                            bytesReturned += it
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (now - started >= 1000L || now - lastReportMs >= 5000L) {
+                                lastReportMs = now
+                                com.infinifolder.storage.DiagnosticLog.record(
+                                    "sftp.range.progress", "reader=${System.identityHashCode(this)} offset=$offset requested=$toRead returned=$it elapsedMs=${now - started} reads=$readCount bytes=$bytesReturned bulkRequests=1"
+                                )
+                            }
+                        }
                     }
-                    stage = "closing-range"
-                    total
-                }.also {
-                    readCount++
-                    bytesReturned += it
-                    val now = android.os.SystemClock.uptimeMillis()
-                    if (now - started >= 1000L || now - lastReportMs >= 5000L) {
-                        lastReportMs = now
-                        com.infinifolder.storage.DiagnosticLog.record(
-                            "sftp.range.progress", "reader=${System.identityHashCode(this)} offset=$offset requested=$toRead returned=$it elapsedMs=${now - started} reads=$readCount bytes=$bytesReturned bulkRequests=1"
-                        )
-                    }
-                }
+                } finally { guard.close() }
             }
         } catch (e: Exception) {
             val causes = generateSequence(e as Throwable) { it.cause }.take(4)
