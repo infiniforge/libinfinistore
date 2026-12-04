@@ -16,3 +16,5 @@ Storage providers and remote/backend resource access.
 - [SOURCE_PROVENANCE.md](../SOURCE_PROVENANCE.md) — source history, provenance, license, and attribution records.
 
 - [SFTP read recovery, timeout/cancellation policy and loopback verification](sftp-recovery.md).
+
+- [Remote connection keep-alives, lifecycle and protocol limits](connection-keepalive.md).

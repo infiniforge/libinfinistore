@@ -25,7 +25,8 @@ data class SftpConfig(
     val timeoutSeconds: Int = 15
 )
 
-class SftpClientPool : Closeable {
+class SftpClientPool(private val keepAliveIntervalMillis: Int = 30_000) : Closeable {
+    init { require(keepAliveIntervalMillis > 0) }
 
     private data class ActiveClient(
         val session: Session,
@@ -404,6 +405,7 @@ class SftpClientPool : Closeable {
             override fun createSocket(host: String, port: Int): java.net.Socket {
                 val socket = java.net.Socket()
                 socket.tcpNoDelay = true
+                socket.keepAlive = true
                 socket.receiveBufferSize = 1024 * 1024
                 socket.sendBufferSize = 1024 * 1024
                 socket.connect(java.net.InetSocketAddress(host, port), config.timeoutSeconds * 1000)
@@ -443,7 +445,8 @@ class SftpClientPool : Closeable {
         session.setConfig("compression.c2s", "none")
 
         session.timeout = config.timeoutSeconds * 1000
-        session.setServerAliveInterval(30_000)
+        session.setServerAliveInterval(keepAliveIntervalMillis)
+        session.setServerAliveCountMax(3)
         try {
             session.connect()
             val channel = session.openChannel("sftp") as ChannelSftp

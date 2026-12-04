@@ -16,6 +16,7 @@ class SmbClientPool(
     private val socketTimeoutMs: Int = 30_000
 ) : AutoCloseable {
 
+    private val keepAlive=com.infinifolder.network.ConnectionKeepAlive()
     private val contextCache = ConcurrentHashMap<String, CIFSContext>()
 
     fun getContext(config: SmbConfig, creds: SmbCredentials): CIFSContext {
@@ -67,6 +68,17 @@ class SmbClientPool(
         return SmbFile(url, context)
     }
 
+    /** Call after successful share I/O; constructing a resource must stay network-free. */
+    fun keepConnected(config:SmbConfig,creds:SmbCredentials,remotePath:String) {
+        val share=remotePath.trim('/').substringBefore('/')
+        if(share.isEmpty())return
+        val context=getContext(config,creds)
+        keepAlive.watch(config.id) {
+            // A fresh handle bypasses metadata caches. QUERY_INFO never modifies a file.
+            SmbFile("smb://${config.host}:${config.port}/$share/",context).use { it.getDiskFreeSpace() }
+        }
+    }
+
     fun testConnection(config: SmbConfig, creds: SmbCredentials): Result<String> {
         val targetStatus = com.infinifolder.storage.NetworkConnectionStatus.target(
             com.infinifolder.model.ResourceRef("smb", SmbUri.build(config.id, config.rootPath).toString()))!!
@@ -110,12 +122,14 @@ class SmbClientPool(
     }
 
     fun disconnect(connectionId: String) {
+        keepAlive.forget(connectionId)
         contextCache.remove(connectionId)?.let { ctx ->
             try { ctx.close() } catch (_: Throwable) {}
         }
     }
 
     override fun close() {
+        keepAlive.close()
         contextCache.keys().toList().forEach { disconnect(it) }
     }
 }

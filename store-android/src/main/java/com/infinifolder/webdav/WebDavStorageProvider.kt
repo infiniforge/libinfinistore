@@ -25,21 +25,26 @@ class WebDavStorageProvider(
     val credentialStore: WebDavCredentialStore = WebDavCredentialStore(context),
     private val connectionLookup: (String) -> ProviderConnection?
 ) : StorageProvider {
-    private val http = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).build()
+    private val http = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).pingInterval(30, TimeUnit.SECONDS).build()
+    private val keepAlive=com.infinifolder.network.ConnectionKeepAlive()
+    private val keepAliveConfigs=java.util.concurrent.ConcurrentHashMap<String,Config>()
+    override fun close() {
+        keepAlive.close();keepAliveConfigs.clear();http.dispatcher.cancelAll();http.connectionPool.evictAll();http.dispatcher.executorService.shutdown()
+    }
     override val id = "webdav"
     override val features = BackendFeatures(randomWrite = Support.UNSUPPORTED, creation = CreationGuarantee.EXCLUSIVE, rename = Support.SUPPORTED, delete = Support.SUPPORTED, nativeLinks = Support.UNSUPPORTED)
     override fun refForUri(uri: Uri) = if (WebDavUri.owns(uri)) ResourceRef(id, uri.toString()) else null
     override fun deviceIdentity(ref: ResourceRef): String? = runCatching { "webdav:${WebDavUri.id(Uri.parse(ref.documentId))}" }.getOrNull()
     override fun parent(ref: ResourceRef): ProviderResult<ResourceRef?> = ProviderResult.Success(WebDavUri.parent(Uri.parse(ref.documentId))?.let { ResourceRef(id, it.toString()) })
 
-    private data class Config(val endpoint: String, val user: String, val password: String, val initialPath: String)
+    private data class Config(val id:String,val endpoint: String, val user: String, val password: String, val initialPath: String)
     private fun config(uri: Uri): Config {
         val c = connectionLookup(WebDavUri.id(uri)) ?: throw IOException("Saved WebDAV connection not found")
         val endpoint = c.options["url"] ?: c.endpoint ?: throw IOException("WebDAV URL is missing")
         val parsed = Uri.parse(endpoint)
         if (parsed.scheme !in setOf("http", "https")) throw IOException("WebDAV URL must start with https:// or http://")
         val cred = credentialStore.load(c.id)
-        return Config(endpoint.trimEnd('/'), c.options["username"].orEmpty(), cred?.password.orEmpty(), c.options["initialPath"] ?: "/")
+        return Config(c.id,endpoint.trimEnd('/'), c.options["username"].orEmpty(), cred?.password.orEmpty(), c.options["initialPath"] ?: "/")
     }
     private fun url(cfg: Config, path: String): String {
         val base = Uri.parse(cfg.endpoint)
@@ -61,6 +66,11 @@ class WebDavStorageProvider(
         headers.forEach { (k,v) -> builder.header(k,v) }
         val requestBody = body?.toRequestBody(headers.entries.firstOrNull { it.key.equals("Content-Type", true) }?.value?.toMediaTypeOrNull())
         val response = http.newCall(builder.method(method, requestBody).build()).execute()
+        if(cfg.id.isNotEmpty() && method!="OPTIONS" && response.isSuccessful) {
+            val previous=keepAliveConfigs.put(cfg.id,cfg)
+            if(previous!=null && previous!=cfg)keepAlive.forget(cfg.id)
+            keepAlive.watch(cfg.id) { request(cfg,cfg.initialPath,"OPTIONS").use { ensureOk(it) } }
+        }
         return DavResponse(response, method)
     }
     private fun ensureOk(c: DavResponse, accepted: IntRange = 200..299) {
@@ -177,7 +187,7 @@ class WebDavStorageProvider(
     override fun copy(source:ResourceRef,destination:ResourceRef)=ProviderResult.Unsupported(ResourceCapability.COPY)
     override fun move(source:ResourceRef,destination:ResourceRef)=ProviderResult.Unsupported(ResourceCapability.MOVE)
     fun testConnection(connection:ProviderConnection, user:String,password:String):Result<String> = runCatching {
-        val cfg=Config(connection.options["url"] ?: connection.endpoint ?: error("URL missing"),user,password,connection.options["initialPath"] ?: "/")
+        val cfg=Config("",connection.options["url"] ?: connection.endpoint ?: error("URL missing"),user,password,connection.options["initialPath"] ?: "/")
         val c=request(cfg,cfg.initialPath,"PROPFIND",mapOf("Depth" to "0","Content-Type" to "application/xml"),"<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>".toByteArray());ensureOk(c);c.close();"Connected to ${cfg.endpoint} (WebDAV PROPFIND succeeded)."
     }
 }

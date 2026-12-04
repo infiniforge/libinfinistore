@@ -18,6 +18,14 @@ class SftpReconnectIntegrationTest {
         val credentials=SftpCredentials(SftpAuthType.KEY_CERT,privateKey=File(root,"client-key").readText())
         fun disconnect() {File(root,"drop").writeText("drop")}
         fun events()=File(root,"connections").readLines().size
+        SftpClientPool(200).use {idle ->
+            idle.withChannel(config,credentials) { it.stat(File(root,"source.bin").absolutePath) }
+            Thread.sleep(100)
+            val before=File(root,"traffic").readLines().size
+            Thread.sleep(900)
+            assertTrue("Idle SSH must emit keep-alive traffic",File(root,"traffic").readLines().size>before)
+            idle.withChannel(config,credentials) { assertEquals(expected.size.toLong(),it.stat(File(root,"source.bin").absolutePath).size) }
+        }
         SftpClientPool().use {pool ->
             pool.openStream(config,credentials,File(root,"source.bin").absolutePath).use {input ->
                 val prefix=ByteArray(65536);var n=0

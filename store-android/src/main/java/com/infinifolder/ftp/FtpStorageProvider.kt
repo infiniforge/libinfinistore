@@ -205,9 +205,10 @@ class FtpStorageProvider(
         val (config, creds) = resolveConfigAndCredentials(connId)
 
         // Use a dedicated client connection for this stream so it doesn't block command pool
-        val client = FtpClientPool().getClient(config, creds)
-        val stream = client.retrieveFileStream(remotePath)
+        val client = clientPool.openTransferClient(config, creds)
+        val stream = try { client.retrieveFileStream(remotePath)
             ?: throw IOException("Failed to retrieve file stream: ${client.safeReplyString()}")
+        } catch(error:Exception) {runCatching {client.disconnect()};throw error}
 
         val wrapped = object : FilterInputStream(stream) {
             private var closed = false
@@ -233,9 +234,10 @@ class FtpStorageProvider(
         val remotePath = FtpUri.getRemotePath(uri)
         val (config, creds) = resolveConfigAndCredentials(connId)
 
-        val client = FtpClientPool().getClient(config, creds)
-        val stream = client.storeFileStream(remotePath)
+        val client = clientPool.openTransferClient(config, creds)
+        val stream = try { client.storeFileStream(remotePath)
             ?: throw IOException("Failed to store file stream: ${client.safeReplyString()}")
+        } catch(error:Exception) {runCatching {client.disconnect()};throw error}
 
         val wrapped = object : FilterOutputStream(stream) {
             private var closed = false

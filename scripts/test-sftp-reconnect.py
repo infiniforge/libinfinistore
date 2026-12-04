@@ -32,7 +32,7 @@ LogLevel ERROR
  server_log=(work/'sshd.log').open('w')
  server=subprocess.Popen(['sshd','-D','-e','-f',str(config)],stdout=server_log,stderr=subprocess.STDOUT)
  listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen();listener.settimeout(.2)
- (work/'port').write_text(str(listener.getsockname()[1]));(work/'user').write_text(getpass.getuser());(work/'connections').write_text('')
+ (work/'port').write_text(str(listener.getsockname()[1]));(work/'user').write_text(getpass.getuser());(work/'connections').write_text('');(work/'traffic').write_text('')
  data=bytes((i*31)%256 for i in range(65536));(work/'source.bin').write_bytes(data*128)
  stop=threading.Event();threads=[];sockets=[];mutex=threading.Lock();latest=[None]
  def relay(client):
@@ -55,7 +55,10 @@ LogLevel ERROR
     for source in ready:
      chunk=source.recv(65536)
      if not chunk:return
-     if mode=='flow':(upstream if source is client else client).sendall(chunk)
+     if mode=='flow':
+      if source is client:
+       with (work/'traffic').open('a') as out:out.write(str(len(chunk))+'\n')
+      (upstream if source is client else client).sendall(chunk)
   except (OSError,ValueError):pass
   finally:
    for sock in [client,upstream]:

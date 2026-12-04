@@ -21,9 +21,12 @@ fun FTPClient.safeReplyString(): String {
 
 class FtpClientPool(
     private val connectTimeoutMs: Int = 10_000,
-    private val dataTimeoutMs: Int = 30_000
+    private val dataTimeoutMs: Int = 30_000,
+    private val keepAliveIntervalMs: Long = 30_000
 ) : AutoCloseable {
 
+    private val keepAlive=com.infinifolder.network.ConnectionKeepAlive(keepAliveIntervalMs)
+    @Volatile private var closed=false
     private val activeClients = ConcurrentHashMap<String, FTPClient>()
 
     private fun createClient(config: FtpConfig): FTPClient {
@@ -40,6 +43,8 @@ class FtpClientPool(
         client.controlEncoding = config.encoding
         client.autodetectUTF8 = true
         client.listHiddenFiles = true
+        client.setControlKeepAliveTimeout(java.time.Duration.ofMillis(keepAliveIntervalMs))
+        client.setControlKeepAliveReplyTimeout(java.time.Duration.ofSeconds(5))
         return client
     }
 
@@ -52,6 +57,7 @@ class FtpClientPool(
             throw IOException("FTP server refused connection: $replyMsg")
         }
         client.soTimeout = dataTimeoutMs
+        client.setKeepAlive(true)
 
         if (config.useFtps && client is FTPSClient) {
             try {
@@ -96,13 +102,25 @@ class FtpClientPool(
         client.setFileType(FTP.BINARY_FILE_TYPE)
     }
 
+    /** Caller owns this transfer-only connection and its final reply; no competing NOOP reader. */
+    fun openTransferClient(config:FtpConfig,creds:FtpCredentials):FTPClient {
+        check(!closed) { "FTP pool is closed" }
+        val client=createClient(config)
+        try { connectAndLogin(client,config,creds);return client }
+        catch(error:Exception) {runCatching {client.disconnect()};throw error}
+    }
+
     @Synchronized
     fun getClient(config: FtpConfig, creds: FtpCredentials): FTPClient {
+        check(!closed) { "FTP pool is closed" }
         val existing = activeClients[config.id]
         if (existing != null && existing.isConnected && existing.isAvailable) {
             try {
-                if (existing.sendNoOp()) {
-                    return existing
+                synchronized(existing) {
+                    if (existing.sendNoOp()) {
+                        watch(config.id,existing)
+                        return existing
+                    }
                 }
             } catch (_: Throwable) {
                 // Stale connection, reconnect below
@@ -110,10 +128,21 @@ class FtpClientPool(
             try { existing.disconnect() } catch (_: Throwable) {}
         }
 
-        val freshClient = createClient(config)
-        connectAndLogin(freshClient, config, creds)
+        keepAlive.forget(config.id)
+        val freshClient = openTransferClient(config,creds)
         activeClients[config.id] = freshClient
+        watch(config.id,freshClient)
         return freshClient
+    }
+
+    private fun watch(id:String,client:FTPClient) {
+        keepAlive.watch(id) {
+            // Serialize with command/range operations, including their final 226 reply.
+            synchronized(client) {
+                if(activeClients[id]===client && client.isConnected && !client.sendNoOp())
+                    throw IOException("FTP keep-alive refused")
+            }
+        }
     }
 
     fun <T> withClient(config: FtpConfig, creds: FtpCredentials, block: (FTPClient) -> T): T {
@@ -154,7 +183,8 @@ class FtpClientPool(
         Result.failure(e)
     }
 
-    fun disconnect(connectionId: String) {
+    @Synchronized fun disconnect(connectionId: String) {
+        keepAlive.forget(connectionId)
         activeClients.remove(connectionId)?.let { client ->
             try {
                 if (client.isConnected) {
@@ -164,7 +194,9 @@ class FtpClientPool(
         }
     }
 
-    override fun close() {
+    @Synchronized override fun close() {
+        closed=true
+        keepAlive.close()
         activeClients.keys().toList().forEach { disconnect(it) }
     }
 }

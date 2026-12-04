@@ -114,3 +114,10 @@ Extracted structurally from [gretchycat/infinifolder](https://github.com/gretchy
 The extension registry now identifies `.rm`/`.rmvb` explicitly, independently of
 the Android MIME table. `.ra` retains its audio identity. Playback dispatch is
 owned by the consuming viewer, not Store.
+
+## Remote connection keep-alives (2026-12-04)
+
+Original Store-owned scheduler/adapters use pinned JSch, Commons Net, jcifs-ng
+and OkHttp public APIs. No third-party sources were changed. Signals, cancellation,
+FTP stream limitations and generated loopback tests are documented in
+[connection keep-alives](docs/connection-keepalive.md).

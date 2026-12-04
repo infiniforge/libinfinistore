@@ -46,6 +46,7 @@ class SmbStorageProvider(
         val (config, creds) = resolveConfigAndCredentials(SmbUri.getConnectionId(uri))
         val file = clientPool.getSmbFile(config, creds, path)
         if (!file.exists()) throw IOException("Resource not found: $path")
+        clientPool.keepConnected(config,creds,path)
         val isDirectory = file.isDirectory
         val isShare = path.trim('/').split('/').size == 1
         ProviderResult.Success(ResourceEntry(ref, ResourceMetadata(
@@ -69,6 +70,7 @@ class SmbStorageProvider(
         val path = SmbUri.getRemotePath(uri)
         val file = clientPool.getSmbFile(config, creds, path)
         if (!file.exists() || file.isDirectory) throw IOException("Not a regular file")
+        clientPool.keepConnected(config,creds,path)
         ProviderResult.Success(com.infinifolder.archive.RangeCachedBlockDevice(SmbBlockDevice(file, !writable)))
     } catch (e: Exception) { ProviderResult.Failure(e.message ?: "Cannot open remote random access", e) }
 
@@ -118,6 +120,7 @@ class SmbStorageProvider(
                 it.connect(); connected = true
                 it.listFiles() ?: throw IOException("Server returned no directory listing")
             }
+            clientPool.keepConnected(config,creds,remotePath)
             val list = mutableListOf<ResourceEntry>()
 
             for (item in files) {
@@ -200,6 +203,7 @@ class SmbStorageProvider(
 
         val smbFile = clientPool.getSmbFile(config, creds, remotePath)
         val stream = smbFile.openInputStream()
+        clientPool.keepConnected(config,creds,remotePath)
         ProviderResult.Success(stream)
     } catch (e: Throwable) {
         ProviderResult.Failure(e.message ?: "Failed to open SMB file for reading", e)
@@ -213,6 +217,7 @@ class SmbStorageProvider(
 
         val smbFile = clientPool.getSmbFile(config, creds, remotePath)
         val stream = smbFile.openOutputStream()
+        clientPool.keepConnected(config,creds,remotePath)
         ProviderResult.Success(stream)
     } catch (e: Throwable) {
         ProviderResult.Failure(e.message ?: "Failed to open SMB file for writing", e)

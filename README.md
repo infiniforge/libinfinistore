@@ -198,3 +198,5 @@ under the caller's connection ID, independently of the temporary probe context.
 ## Separation audit update
 
 Resource contracts, local/SAF adapters, generic operations and guarded I/O now belong to libinfinicore. Store owns concrete remote protocols, torrent/installed-app/virtual-location providers and advanced routing. Store re-exports Core for existing callers; Core never depends on Store.
+
+- [Remote connection keep-alives, lifecycle and protocol limits](docs/connection-keepalive.md).
