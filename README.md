@@ -38,7 +38,16 @@ It does not infer package names from authorities or require access to a document
 tree. Hosts can use that package's existing app-icon service for public storage
 entries while retaining access badges for directories awaiting a grant.
 
-`store-android` contains the existing resource/provider contracts and local/SAF/network/torrent implementations, guarded content replacement, cache and transfer operations. It depends only on Stream within the family, never Vault. Playlist-container parsing lives in Vault and delegates to Sound's small API. Generic legacy BlockDevice/cache/cancellation and archive URI/format-hint helpers remain here temporarily to avoid a Store/Vault cycle; reader/parser implementations are in Vault. Host StorageRuntime/RoutingStorageProvider and external-edit orchestration remain in InfiniFolder. Diagnostic publication receives a host-injected provider callback; the library never instantiates that runtime. ProviderStreams/BlockDeviceSource/StreamBlockDevice bridge sequential and positional access without hidden spooling or EOF changes in old APIs.
+`store-android` owns remote protocol clients, torrent/installed-app/virtual
+location providers and provider integration. Shared resource contracts,
+local/SAF adapters, generic operations, guarded replacement/recovery, cache and
+MIME services belong to libinfinicore, which Store re-exports for compatible
+callers. Core/Stream dependencies are explicit; Store never depends on Vault.
+Archive/filesystem parsing and playlist-container compatibility live in Vault,
+which delegates playlist semantics to Sound. Host StorageRuntime, cache policy,
+UI and external-edit orchestration remain in Folder. Diagnostic publication
+receives a host-injected provider callback. Existing stream/block bridges retain
+ownership and positional capabilities without hidden spooling.
 
 Protocol dependencies and permissions are preserved. This initial module is Android-specific, not a portable reimplementation of network providers. The next split can separate pure resource types without breaking callers.
 
